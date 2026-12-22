@@ -5,6 +5,9 @@ struct BaiyunKeysApp: App {
     @State private var store = AppStore()
     @State private var unlocker = UnlockService()
 
+    // 桌面长按快捷方式：scene-based App 必须挂 SceneDelegate 才能收到点击回调
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     init() {
         // iOS 15+ 起 UITabBar 有 standard / scrollEdge 两套 appearance，
         // scrollEdge 默认透明——ScrollView 滚到边缘时会切成它，看起来就是
@@ -42,6 +45,9 @@ struct BaiyunKeysApp: App {
                 .environment(unlocker)
                 .tint(Theme.brand)
                 .onOpenURL(perform: handleIncomingURL)
+                .task {
+                    await PermissionManager.shared.requestAllIfNeeded()
+                }
         }
     }
 

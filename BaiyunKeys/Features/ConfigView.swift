@@ -7,6 +7,7 @@ struct ConfigView: View {
     @Environment(AppStore.self) private var store
     @Environment(UnlockService.self) private var unlocker
     @Environment(\.openURL) private var openURL
+    @ObservedObject private var permissions = PermissionManager.shared
 
     @State private var editing: DoorConfig?
     @State private var phone = ""
@@ -70,7 +71,10 @@ struct ConfigView: View {
         } message: {
             Text("将删除全部 \(store.doors.count) 套门禁参数，此操作不可撤销。")
         }
-        .onAppear(perform: consumePendingEdit)
+        .onAppear {
+            consumePendingEdit()
+            permissions.refresh()
+        }
         .onChange(of: store.pendingEditDoorID) { _, _ in consumePendingEdit() }
         .sheet(isPresented: $showImportSheet) {
             ImportSheet { text in
@@ -183,7 +187,6 @@ struct ConfigView: View {
             CardHeader(title: "自动获取配置", subtitle: "从官方拉取已授权门禁", symbol: "antenna.radiowaves.left.and.right", tint: Theme.info)
 
             PrefMenuRow(title: "方式",
-                        subtitle: fetchMethodSubtitle,
                         current: store.fetchMethod.pickerLabel) {
                 Picker("方式", selection: $store.fetchMethod) {
                     ForEach(AppStore.FetchMethod.allCases) { method in
@@ -232,14 +235,6 @@ struct ConfigView: View {
             if openIdInput.isEmpty { openIdInput = store.openId }
             if smPublicKeyInput.isEmpty { smPublicKeyInput = store.smPublicKey }
             if smPrivateKeyInput.isEmpty { smPrivateKeyInput = store.smPrivateKey }
-        }
-    }
-
-    private var fetchMethodSubtitle: String {
-        switch store.fetchMethod {
-        case .idcard:     return "需要本人身份证号"
-        case .openid:     return "免身份证，需本人 OpenID"
-        case .openid_sm2: return "加密下发，需本人 OpenID + SM2 公/私钥"
         }
     }
 
@@ -388,6 +383,7 @@ struct ConfigView: View {
 
             Divider().overlay(Theme.separator)
             Group {
+                FlatToggle(title: "自动检查更新", subtitle: "后台自动检查更新，有新版时首页图标亮红点", isOn: $store.autoCheckUpdate)
                 FlatToggle(title: "启用生物识别", subtitle: "启动 App 时用 Face ID / Touch ID 验证", isOn: $store.requireBiometric)
                 PrefMenuRow(title: "外观", subtitle: "深色模式跟随系统或强制指定", current: store.theme.label) {
                     Picker("外观", selection: $store.theme) {
@@ -441,7 +437,30 @@ struct ConfigView: View {
             VStack(spacing: 8) {
                 aboutRow("App 版本", Self.appVersion)
                 aboutRow("iOS 版本", UIDevice.current.systemVersion)
-                aboutRow("蓝牙状态", unlocker.bluetoothStatus)
+            }
+
+            Divider().overlay(Theme.separator)
+
+            VStack(spacing: 8) {
+                permissionRow("蓝牙", state: permissions.bluetooth) {
+                    if permissions.bluetooth.canRequest {
+                        permissions.requestBluetoothIfNeeded()
+                    } else if permissions.bluetooth.canOpenSettings {
+                        permissions.openSettings()
+                    }
+                }
+                permissionRow("相机", state: permissions.camera) {
+                    if permissions.camera.canRequest {
+                        Task { await permissions.requestCameraIfNeeded() }
+                    } else if permissions.camera.canOpenSettings {
+                        permissions.openSettings()
+                    }
+                }
+                permissionRow(
+                    "生物识别",
+                    state: permissions.biometric,
+                    label: permissions.biometric == .granted ? "可用" : "未启用或设备不支持"
+                )
             }
 
             Text("本 App 只在本机复用你已获授权的门禁凭据，不含任何破解或绕过逻辑，也不会把门禁参数上传到任何服务器。")
@@ -472,6 +491,31 @@ struct ConfigView: View {
             Text(value)
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(Theme.textPrimary)
+        }
+    }
+
+    @ViewBuilder
+    private func permissionRow(
+        _ title: String,
+        state: PermissionState,
+        label: String? = nil,
+        action: (() -> Void)? = nil
+    ) -> some View {
+        HStack {
+            Text(title)
+                .font(.system(size: 13))
+                .foregroundStyle(Theme.textSecondary)
+            Spacer()
+            if let action, state.canRequest || state.canOpenSettings {
+                Button(state.canRequest ? "授权" : "去设置", action: action)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(state.canRequest ? Theme.brand : Theme.warn)
+            } else {
+                let value = label ?? (state == .granted ? "已授权" : state.label)
+                Text(value)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(state == .granted ? Theme.brand : Theme.textSecondary)
+            }
         }
     }
 

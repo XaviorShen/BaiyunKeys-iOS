@@ -37,6 +37,18 @@ struct RootView: View {
     /// 「切回也开锁」的节流：短时间内反复切前后台不重复触发。
     @State private var lastResumeUnlockAt: Date = .distantPast
 
+    /// 本次回前台已经在处理一次明确的开锁请求（长按快捷方式 / URL / 快捷指令）。
+    /// 用来阻止「切回也开锁」抢在同一时刻去开默认门，把指定门挤掉。
+    @State private var pendingUnlockInFlight = false
+
+    /// 最近 2 秒内是否点过桌面长按快捷方式。delegate 回调一进来就落时间戳，
+    /// 自动开锁闭包执行时查它——窗口远大于系统回调延迟，确定性挡住抢开默认门。
+    private var shortcutJustTriggered: Bool {
+        let at = UserDefaults.standard.double(forKey: "shortcutUnlockAt")
+        guard at > 0 else { return false }
+        return Date().timeIntervalSince1970 - at < 2
+    }
+
     private static let secretCode = "123456789"
     /// 从隐藏切换到显示所需的点击次数（需再输访问码）。
     private static let tapsToShow = 10
@@ -110,7 +122,22 @@ struct RootView: View {
             }
         }
         .animation(.snappy, value: rootToast)
-        .onAppear(perform: handleLaunch)
+        .onAppear {
+            handleLaunch()
+            // 桌面长按快捷方式：每次进首页按当前门禁列表刷新
+            AppShortcuts.sync(doors: store.doors)
+        }
+        .onChange(of: store.doors) { _, doors in
+            AppShortcuts.sync(doors: doors)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .shortcutUnlockRequested)) { note in
+            // 桌面长按：App 已在前台时 scenePhase 不变，靠通知触发消费；
+            // 用通知 object 带的 door id（确定），写回 pending 后走现有开锁逻辑。
+            if let doorID = note.object as? String {
+                store.pendingUnlockDoorID = doorID
+            }
+            handlePendingIntent()
+        }
         .onChange(of: store.elderMode) { _, on in
             // 开启长辈模式后配置 tab 已被移除；若此刻仍停在 config
             // （例如通过 URL scheme 打开），把 tab 拉回 home 保持一致。
@@ -228,6 +255,10 @@ struct RootView: View {
     }
 
     // MARK: - 隐藏入口
+    //
+    // 注：如果你 fork 本项目并计划开源，请不要在 README 里直接说明
+    // 这里的开启流程（连点次数、访问码等）。默认隐藏的本意就是不把
+    // 钥匙摆在门口。对想了解的人，源码本身已经说明了一切。
 
     private func registerConfigTap() {
         let now = Date()
@@ -285,33 +316,45 @@ struct RootView: View {
 
     /// 处理由快捷指令 / URL scheme 写入的开锁请求。生物识别通过之后调，或没开时直接调。
     private func handlePendingIntent() {
-        // 每次都尝试一下 quick unlock，等 pending 处理完再决定要不要开
-        defer { triggerQuickUnlockIfNeeded() }
-
         guard let pending = store.pendingUnlockDoorID else { return }
         store.pendingUnlockDoorID = nil
 
         let door = store.doors.first { $0.id == pending } ?? store.current
         guard let door, door.isUsable else { return }
+
+        // 有明确的开锁请求，标记 in-flight：让「切回也开锁」「打开即开锁」
+        // 都跳过，否则它们会在同一个 0.3s 窗口里开默认门，把这里指定的门挤掉。
+        pendingUnlockInFlight = true
         tab = .home
         store.select(id: door.id)
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
             unlocker.unlock(door, store: store)
+            // 延后清除：系统在 scenePhase.active 之后才回调 shortcut 的
+            // performActionFor，自动开锁的 0.35s 定时器那时可能已在队列里，
+            // 标志要保持到它们执行过之后，闭包内部才能靠它跳过。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                self.pendingUnlockInFlight = false
+            }
         }
     }
 
     /// 冷启动那次自动开锁：快速模式在则扫描池里任一门锁；否则退回打开即开锁的当前门锁。
     /// `didAutoUnlock` 保证本进程只触发一次，避免 handleLaunch 被多次调用时重复开。
     private func triggerQuickUnlockIfNeeded() {
+        // 有明确开锁请求在处理，跳过自动开锁，别去开默认门
+        guard !pendingUnlockInFlight, !shortcutJustTriggered else { return }
         guard !didAutoUnlock, !unlocker.phase.isBusy else { return }
         if store.autoUnlockOnForeground, !store.doors.filter(\.isUsable).isEmpty {
             didAutoUnlock = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                // 执行时再查一次：shortcut 的 performActionFor 可能在调度之后才到
+                guard !self.pendingUnlockInFlight, !self.shortcutJustTriggered else { return }
                 unlocker.unlockAny(store: store)
             }
         } else if store.quickUnlock, let door = store.current, door.isUsable {
             didAutoUnlock = true
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard !self.pendingUnlockInFlight, !self.shortcutJustTriggered else { return }
                 unlocker.unlock(door, store: store)
             }
         }
@@ -320,10 +363,13 @@ struct RootView: View {
     /// 从后台回前台的自动开锁：优先走快速模式；否则若「打开即开锁 + 切回也开锁」
     /// 都开着，用静默开锁跑一次当前门锁的缓存直连（没缓存就悄悄跳过）。3 秒节流。
     private func triggerResumeUnlockIfNeeded() {
+        // 长按快捷方式等明确请求已在开锁，跳过「切回也开锁」
+        guard !pendingUnlockInFlight, !shortcutJustTriggered else { return }
         guard !unlocker.phase.isBusy else { return }
 
         if store.autoUnlockOnForeground, !store.doors.filter(\.isUsable).isEmpty {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+                guard !self.pendingUnlockInFlight, !self.shortcutJustTriggered else { return }
                 unlocker.unlockAny(store: store)
             }
             return
@@ -334,6 +380,7 @@ struct RootView: View {
         guard now.timeIntervalSince(lastResumeUnlockAt) > 3 else { return }
         lastResumeUnlockAt = now
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
+            guard !self.pendingUnlockInFlight, !self.shortcutJustTriggered else { return }
             unlocker.unlockIfCached(door, store: store)
         }
     }
