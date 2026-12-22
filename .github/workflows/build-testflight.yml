@@ -22,8 +22,8 @@ env:
 
 jobs:
   testflight:
-    # objectVersion 77 的工程需要 Xcode 16，必须 macos-15
-    runs-on: macos-15
+    # arm64 的 macos-15 长期排队(capacity constraints)，改用带 Xcode 26 的 Intel 镜像
+    runs-on: macos-15-intel
     timeout-minutes: 40
 
     steps:
